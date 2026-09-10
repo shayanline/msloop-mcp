@@ -146,25 +146,36 @@ function getCookiesDbPath(dataDir: string, profile: string): string | null {
 // SQLite reading (sql.js — pure JS/WASM, no native deps)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const MICROSOFT_DOMAINS_SQL = [
-  '%microsoftonline%',
-  '%login.live.com%',
-  '%login.microsoft.com%',
-  '%microsoft.com%',
-  '%cloud.microsoft%',
-  '%sharepoint.com%',
-  '%office.com%',
-  '%office365.com%',
-  '%outlook.com%',
-].map(d => `host_key LIKE '${d}'`).join(' OR ');
+/**
+ * Only the domains Loop's own sign-in flow needs. Matched as exact host or
+ * subdomain rather than a substring, so a host merely containing one of these
+ * strings (e.g. "office.com.example.net") is not picked up.
+ */
+const MICROSOFT_COOKIE_DOMAINS = [
+  'microsoftonline.com',
+  'login.live.com',
+  'login.microsoft.com',
+  'cloud.microsoft',
+  'sharepoint.com',
+  'office.com',
+];
+
+const MICROSOFT_DOMAINS_SQL = MICROSOFT_COOKIE_DOMAINS
+  .map(d => `host_key = '${d}' OR host_key LIKE '%.${d}'`)
+  .join(' OR ');
 
 async function readCookiesFromDb(dbPath: string): Promise<RawCookie[]> {
-  const tmpDb = path.join(os.tmpdir(), `msloop-mcp-cookies-${Date.now()}.db`);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'msloop-mcp-'));
+  const tmpDb = path.join(tmpDir, 'cookies.db');
   try {
     fs.copyFileSync(dbPath, tmpDb);
+    fs.chmodSync(tmpDb, 0o600);
     for (const ext of ['-wal', '-shm']) {
       const src = dbPath + ext;
-      if (fs.existsSync(src)) fs.copyFileSync(src, tmpDb + ext);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, tmpDb + ext);
+        fs.chmodSync(tmpDb + ext, 0o600);
+      }
     }
 
     const initSqlJs = (await import('sql.js')).default;
@@ -199,9 +210,7 @@ async function readCookiesFromDb(dbPath: string): Promise<RawCookie[]> {
     logger.debug('Failed to read cookies DB', err instanceof Error ? err.message : String(err));
     return [];
   } finally {
-    for (const f of [tmpDb, `${tmpDb}-wal`, `${tmpDb}-shm`]) {
-      try { fs.unlinkSync(f); } catch { /* ignore */ }
-    }
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 }
 
@@ -278,12 +287,16 @@ function getWindowsDecryptionKey(dataDir: string): Buffer | null {
 
     const encryptedKeyBytes = Buffer.from(encryptedKeyB64, 'base64');
     const dpapiBlob = encryptedKeyBytes.subarray(5); // strip "DPAPI"
-    const dpapiB64 = dpapiBlob.toString('base64');
 
-    const psScript = `Add-Type -AssemblyName System.Security; [System.Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect([System.Convert]::FromBase64String('${dpapiB64}'), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))`;
+    // Passed via the environment so file contents never reach the command line.
+    const psScript = `Add-Type -AssemblyName System.Security; [System.Convert]::ToBase64String([System.Security.Cryptography.ProtectedData]::Unprotect([System.Convert]::FromBase64String($env:MSLOOP_DPAPI_BLOB), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser))`;
     const decryptedB64 = execSync(
       `powershell -NoProfile -NonInteractive -Command "${psScript}"`,
-      { encoding: 'utf8', timeout: 10_000 },
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: { ...process.env, MSLOOP_DPAPI_BLOB: dpapiBlob.toString('base64') },
+      },
     ).trim();
 
     const key = Buffer.from(decryptedB64, 'base64');
